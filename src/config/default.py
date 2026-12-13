@@ -9,6 +9,7 @@ class Settings:
     SOURCE_SCHEMA = environ.get("SOURCE_SCHEMA", "public")
     TARGET_SCHEMA = environ.get("TARGET_SCHEMA", "public")
     REMOTE_SCHEMA = environ.get("REMOTE_SCHEMA", "remote")
+    BATCH_SIZE    = int(environ.get("BATCH_SIZE", "100"))
 
     CONNECTION_POOL_SIZE = int(environ.get("CONNECTION_POOL_SIZE", "5"))
 

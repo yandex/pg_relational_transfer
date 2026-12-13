@@ -84,6 +84,16 @@ class DataGraphRules:
 
         return query
 
+    def enrich_query_batch(self, query: str, edge: RelationEdge) -> str:
+        if edge.target_table in self._rules and TraversalRuleTypes.NO_ENTER in self._rules[edge.target_table]:
+            for rule in self._rules[edge.target_table][TraversalRuleTypes.NO_ENTER]:
+                query = rule.enrich_query_batch(query=query)
+        if edge.source_table in self._rules and TraversalRuleTypes.NO_EXIT in self._rules[edge.source_table]:
+            for rule in self._rules[edge.source_table][TraversalRuleTypes.NO_EXIT]:
+                query = rule.enrich_query_batch(query=query, edge=edge)
+
+        return query
+
 
 @dataclass
 class GraphRuleManager:

@@ -34,7 +34,7 @@ class DataManager:
     }
 
     _INCOMPATIBLE_WALKER_TO_WRITERS_MAP: dict[WalkerVersion, set[WriterVersion]] = {
-        WalkerVersion.DATA_GRAPH_WALKER: {WriterVersion.VIA_FDW_BATCH},
+        # WalkerVersion.DATA_GRAPH_WALKER: {WriterVersion.VIA_FDW_BATCH},
         WalkerVersion.TABLE_TREE_WALKER: {WriterVersion.VIA_FDW_SINGLE},
     }
 
@@ -56,6 +56,7 @@ class DataManager:
             graph_rule_manager: GraphRuleManager = RuleLoader.load_rules(rules_path=rule_path)
             self._validate_source_rules(source_rules=graph_rule_manager.source_rules)
             self.additional_walker_kwargs["graph_rule_manager"] = graph_rule_manager
+            self.additional_walker_kwargs["batch_mode"] = writer_version == WriterVersion.VIA_FDW_BATCH
         elif walker_version == WalkerVersion.TABLE_TREE_WALKER:
             table_tree = TableTreeLoader.load_table_tree(filename=rule_path)
             self.additional_walker_kwargs["table_tree"] = table_tree
