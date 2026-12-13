@@ -117,6 +117,7 @@ class BatchOfDataWriterViaFDW(BaseDataWriterViaFDW):
         INSERT INTO {settings.TARGET_SCHEMA}.{sa_table}
             SELECT {table_columns_with_commas} FROM {settings.REMOTE_SCHEMA}.{sa_table} AS source
             JOIN pairs ON source.ctid = pairs.ctid AND source.tableoid = pairs.tableoid
+            WHERE source.ctid = ANY($1::tid[])
             ON CONFLICT ({table_pk_with_commas})
             DO UPDATE SET ({table_columns_with_commas})=({table_columns_excluded_with_commas})
         """
