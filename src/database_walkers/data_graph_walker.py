@@ -19,6 +19,7 @@ from src.node_keepers.node_keeper import NodeIdKeeper
 from src.node_keepers.node_queue import NodeQueue
 from src.utils.database_config import DatabaseConfig
 from src.utils.timer import timer
+from src.utils.sql_ident import quote_ident, quote_idents
 
 
 logger = getLogger("DATA_GRAPH_WALKER")
@@ -58,7 +59,7 @@ class DataGraphWalker:
         async def initial_select(_table: str):
             async with await self.database_connector.connect() as conn:
                 condition = self._graph_rule_manager.source_rules.get_where_condition(_table)
-                query = f"SELECT ctid, tableoid FROM {_table} WHERE {condition}"
+                query = f"SELECT ctid, tableoid FROM {quote_ident(_table)} WHERE {condition}"
                 ids = await self.database_connector.execute(connection=conn, query=query)
                 for ctid, tableoid in ids:
                     start_nodes.append(DataNode(_table, ctid, tableoid))
@@ -74,10 +75,14 @@ class DataGraphWalker:
 
         async def select_next_nodes(_ref_node: RelationEdge):
             async with await self.database_connector.connect() as conn:
+                target_table = quote_ident(_ref_node.target_table)
+                source_table = quote_ident(_ref_node.source_table)
+                target_key = quote_idents(_ref_node.target_key)
+                source_key = quote_idents(_ref_node.source_key)
                 select_next_ctid_query = f"""
-                SELECT ctid, tableoid FROM {_ref_node.target_table}
-                    WHERE ({", ".join(_ref_node.target_key)}) = (
-                        SELECT ({", ".join(_ref_node.source_key)}) FROM {_ref_node.source_table}
+                SELECT ctid, tableoid FROM {target_table}
+                    WHERE ({target_key}) = (
+                        SELECT {source_key} FROM {source_table}
                             WHERE ctid = '{cur_node.ctid}' AND tableoid = '{cur_node.tableoid}'
                     )
                 """
@@ -109,10 +114,11 @@ class DataGraphWalker:
 
         async def select_next_nodes(_ref_node: RelationEdge):
             async with await self.database_connector.connect() as conn:
-                source_key = ", ".join(_ref_node.source_key)
-                target_key = ", ".join(_ref_node.target_key)
+                target_table = quote_ident(_ref_node.target_table)
+                source_table = quote_ident(_ref_node.source_table)
+                target_key = quote_idents(_ref_node.target_key)
+                source_key = quote_idents(_ref_node.source_key)
 
-                source_table = _ref_node.source_table
                 source_query = f"""
                     SELECT {source_key} FROM {source_table}
                     JOIN pairs ON {source_table}.ctid = pairs.ctid AND {source_table}.tableoid = pairs.tableoid
@@ -126,8 +132,8 @@ class DataGraphWalker:
                     WITH pairs (ctid, tableoid) AS (
                         SELECT * FROM unnest($1::tid[], $2::oid[])
                     )
-                    SELECT ctid, tableoid FROM {_ref_node.target_table}
-                    WHERE {target_key} IN ({source_query})
+                    SELECT ctid, tableoid FROM {target_table}
+                    WHERE ({target_key}) IN ({source_query})
                 """
                 select_next_ctid_query = self._graph_rule_manager.data_graph_rules.enrich_query_batch(
                     query=select_next_ctid_query,

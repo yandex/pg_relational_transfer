@@ -6,7 +6,7 @@ from src.data_structures.data_node import DataBatch
 from src.data_structures.table_tree import TableTree, TableTreeEdge
 from src.database.connectors.async_connector import AsyncDatabaseConnector
 from src.utils.database_config import DatabaseConfig
-
+from src.utils.sql_ident import quote_ident, quote_idents
 
 logger = getLogger("TABLE_TREE_WALKER")
 
@@ -61,9 +61,14 @@ class TableTreeWalker:
         self, tree_edge: TableTreeEdge, source_batch: DataBatchCtidTableoid | None = None
     ) -> DataBatchCtidTableoid:
         async with await self.database_connector.connect() as conn:
+            target_table_quoted = quote_ident(tree_edge.target_table)
+            source_table_quoted = quote_ident(tree_edge.source_table)
+            target_key_quoted = quote_idents(tree_edge.target_key)
+            source_key_quoted = quote_idents(tree_edge.source_key)
+
             query_args = []
             if not source_batch:
-                select_next_batch_query = f"SELECT ctid, tableoid FROM {tree_edge.target_table}"
+                select_next_batch_query = f"SELECT ctid, tableoid FROM {target_table_quoted}"
                 if tree_edge.where_clause:
                     select_next_batch_query += f" WHERE ({tree_edge.where_clause})"
             else:
@@ -71,9 +76,9 @@ class TableTreeWalker:
                 WITH pairs (ctid, tableoid) AS (
                     SELECT * FROM unnest($1::tid[], $2::oid[])
                 )
-                SELECT ctid, tableoid FROM {tree_edge.target_table}
-                WHERE {tree_edge.target_key} IN (
-                    SELECT {tree_edge.source_key} FROM {tree_edge.source_table} AS source
+                SELECT ctid, tableoid FROM {target_table_quoted}
+                WHERE {target_key_quoted} IN (
+                    SELECT {source_key_quoted} FROM {source_table_quoted} AS source
                     JOIN pairs ON source.ctid = pairs.ctid AND source.tableoid = pairs.tableoid
                 )
                 """
