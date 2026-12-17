@@ -1,5 +1,6 @@
 import asyncio
 from logging import getLogger
+import os
 import sys
 
 import click
@@ -7,7 +8,7 @@ import click
 from src.common.enums import RuleLoaderTypes, WalkerVersion, WriterVersion
 from src.config import settings
 from src.task_managers import DataManager, SchemaManager
-from src.utils.database_config import DatabaseConfig, create_database_config_from_dsn
+from src.utils.database_config import DatabaseConfig, build_dsn, create_database_config_from_dsn
 from src.utils.path_builder import PathBuilder
 
 
@@ -138,3 +139,75 @@ def build_path(db: str, rule_path: str, max_depth: int, output_path: str, rule_l
         output_path=output_path,
         rule_loader_type=rule_loader_type,
     )
+
+
+def default_seed_dsn() -> str:
+    """Connection to the database from docker-compose.yml, taken from .env (POSTGRES_* or DB_SOURCE_*)."""
+    user = os.environ.get("POSTGRES_USER") or os.environ.get("DB_SOURCE_USERNAME") or "postgres"
+    password = os.environ.get("POSTGRES_PASSWORD") or os.environ.get("DB_SOURCE_PASSWORD")
+    database = os.environ.get("POSTGRES_DB") or os.environ.get("DB_SOURCE_NAME") or user
+    port = os.environ.get("POSTGRES_PORT") or os.environ.get("DB_SOURCE_PORT") or "5432"
+    host = os.environ.get("POSTGRES_HOST", "localhost")
+    return build_dsn(
+        dialect="postgresql", driver=None, username=user, password=password, host=host, port=port, database=database
+    )
+
+
+@click.command("seed")
+@click.option("--db", required=False, help="Database connection url. By default the database from .env")
+@click.option(
+    "--schema-file",
+    default="kelvin-schema.sql",
+    show_default=True,
+    type=click.Path(exists=True, dir_okay=False),
+    help="Schema-only dump to restore before seeding",
+)
+@click.option("--size", default="2GB", show_default=True, help="Target database size, e.g. 2GB, 500MB")
+@click.option("--seed", "seed_value", default=42, show_default=True, help="Random seed: same seed, same data")
+@click.option("--jobs", default=None, type=int, help="Parallel connections. By default the number of CPUs (max 8)")
+@click.option(
+    "--attempts-share",
+    default=0.25,
+    show_default=True,
+    help="Share of the size taken by results_clessonattempt",
+)
+@click.option("--scale", default=None, type=float, help="Fixed scale instead of calibrating to --size (reproducible)")
+@click.option("--attempts", default=None, type=int, help="Fixed number of attempts, used together with --scale")
+@click.option("--yes", is_flag=True, help="Do not ask before re-creating a non-empty schema")
+def seed(  # noqa: PLR0917 (click passes options positionally)
+    db: str | None,
+    schema_file: str,
+    size: str,
+    seed_value: int,
+    jobs: int | None,
+    attempts_share: float,
+    scale: float | None,
+    attempts: int | None,
+    yes: bool,
+) -> None:
+    """Re-create the schema from a dump and fill it with FK-consistent test data of a given size."""
+    from src.seeder.seeder import Seeder, human  # noqa: PLC0415 (keeps the other commands fast to start)
+
+    db_config = read_database_config(db or default_seed_dsn(), password_from_env_vars=settings.DB_PASSWORD)
+    seeder = Seeder(
+        dsn=db_config.dsn,
+        schema_file=schema_file,
+        size=size,
+        seed=seed_value,
+        jobs=jobs,
+        attempts_share=attempts_share,
+        scale=scale,
+        attempts_rows=attempts,
+    )
+    if seeder.has_tables() and not yes:
+        click.confirm(
+            f"Schema public in {db_config.database} already has tables. Drop it and fill it again?", abort=True
+        )
+    result = seeder.run()
+
+    click.echo(f"\nDatabase size: {human(result.database_size)} (target {size}), {result.elapsed / 60:.1f} min")
+    click.echo(f"Attempts: {result.attempts_rows:,} rows, users: {result.rows.get('accounts_user', 0):,}")
+    click.echo(f"Same data again: --seed {seed_value} --scale {result.scale:g} --attempts {result.planned_attempts}")
+    click.echo("Largest tables (with indexes):")
+    for table, table_size in sorted(result.sizes_by_group.items(), key=lambda x: -x[1])[:15]:
+        click.echo(f"  {human(table_size):>10}  {table}")
