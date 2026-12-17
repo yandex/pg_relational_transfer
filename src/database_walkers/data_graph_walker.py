@@ -2,6 +2,8 @@ import asyncio
 from collections.abc import Callable
 from logging import getLogger
 
+from src.config import settings
+from src.database_walkers.table_tree_walker import DataBatchCtidTableoid
 from src.common.enums import IsolationLevel
 from src.data_structures.data_node import DataNode
 from src.data_structures.table_graph import (
@@ -30,18 +32,25 @@ class DataGraphWalker:
         source_db_config: DatabaseConfig,
         graph_rule_manager: GraphRuleManager,
         data_sending_callback: Callable,
+        batch_mode: bool = False,
     ):
         self.database_connector = AsyncDatabaseConnector(database_dsn=source_db_config.dsn)
 
         self._graph_rule_manager = graph_rule_manager
         self._data_sending_callback = data_sending_callback
 
+        self.batch_mode = batch_mode
+        self.batch_size = settings.BATCH_SIZE
+
         with SyncDatabaseConnector(database_dsn=source_db_config.dsn) as sync_database_connector:
             metadata = metadata_utils.get_reflected_metadata(database_connector=sync_database_connector)
             self._database_tables = metadata_utils.get_tables_from_metadata(metadata)
 
     async def start_walk(self):
-        await self._run_bfs_for_data_graph()
+        if self.batch_mode:
+            await self._run_bfs_for_data_graph_batched()
+        else:
+            await self._run_bfs_for_data_graph()
 
     async def _find_start_nodes(self) -> list[DataNode]:
         start_nodes: list[DataNode] = []
@@ -88,6 +97,98 @@ class DataGraphWalker:
                 tg.create_task(select_next_nodes(ref_node))
 
         return next_nodes
+
+    async def _find_next_nodes_batched(
+            self,
+            batch: DataBatchCtidTableoid,
+            graph_of_tables: TableGraph
+    ) -> list[DataNode]:
+        next_nodes: list[DataNode] = []
+        ctid_list = [key[0] for key in batch.keys]
+        tableoid_list = [key[1] for key in batch.keys]
+
+        async def select_next_nodes(_ref_node: RelationEdge):
+            async with await self.database_connector.connect() as conn:
+                source_key = ", ".join(_ref_node.source_key)
+                target_key = ", ".join(_ref_node.target_key)
+                select_next_ctid_query = f"""
+                            WITH pairs (ctid, tableoid) AS (
+                                SELECT * FROM unnest($1::tid[], $2::oid[])
+                            )
+                            SELECT ctid, tableoid FROM {_ref_node.target_table}
+                            WHERE ({target_key}) in (
+                                SELECT ({source_key}) FROM {_ref_node.source_table} AS source
+                                JOIN pairs ON source.ctid = pairs.ctid AND source.tableoid = pairs.tableoid
+                            )
+                            """
+                select_next_ctid_query = self._graph_rule_manager.data_graph_rules.enrich_query_batch(
+                    query=select_next_ctid_query,
+                    edge=_ref_node,
+                )
+                next_ids = await self.database_connector.execute(
+                    conn,
+                    select_next_ctid_query,
+                    ctid_list,
+                    tableoid_list
+                )
+                for next_ctid, next_tableoid in next_ids:
+                    next_nodes.append(DataNode(_ref_node.target_table, next_ctid, next_tableoid))
+
+        async with asyncio.TaskGroup() as tg:
+            for ref_node in graph_of_tables[batch.table]:
+                tg.create_task(select_next_nodes(ref_node))
+        return next_nodes
+
+    @staticmethod
+    def _pop_batch(node_queue: NodeQueue, batch_size: int = 1) -> list[DataNode]:
+        batch: list[DataNode] = []
+        if not node_queue:
+            return batch
+        batch.append(node_queue.popleft())
+        table = batch[0].table
+        while node_queue and len(batch) < batch_size and node_queue[0].table == table:
+            batch.append(node_queue.popleft())
+        return batch
+
+    async def _run_bfs_for_data_graph_batched(self) -> None:
+        graph_of_tables = build_table_graph_from_tables(
+            database_tables=self._database_tables,
+            extract_table_function=lambda table: table.name
+        )
+        logger.debug("start_session...")
+        await self.database_connector.begin(IsolationLevel.REPEATABLE_READ, readonly=True)
+
+        graph_of_tables = graph_of_tables + graph_of_tables.get_inverse()
+        graph_of_tables = self._graph_rule_manager.table_graph_rules.update_graph(graph_of_tables)
+        logger.debug("graph_of_tables: %s", graph_of_tables)
+
+        logger.debug("find start nodes...")
+        start_nodes: list[DataNode] = await self._find_start_nodes()
+        logger.debug("start nodes: %s", ", ".join(map(str, start_nodes)))
+        nodes_visited = NodeIdKeeper(start_nodes)
+        node_queue = NodeQueue(start_nodes)
+        logger.debug("start of the main loop")
+        while node_queue:
+            logger.debug("start of the iteration...")
+            cur_nodes: list[DataNode] = self._pop_batch(node_queue, batch_size=self.batch_size)
+            logger.debug("currrent nodes: %s", ", ".join(map(str, cur_nodes)))
+            logger.debug("push for copy...")
+            batch = DataBatchCtidTableoid(
+                table=cur_nodes[0].table,
+                keys={(node.ctid, node.tableoid) for node in cur_nodes}
+            )
+            self._data_sending_callback(batch=batch)
+            logger.debug("find next nodes...")
+
+            for next_node in await self._find_next_nodes_batched(batch=batch, graph_of_tables=graph_of_tables):
+                logger.debug("next node: %s", next_node)
+                if next_node not in nodes_visited:
+                    logger.debug("new node!")
+                    nodes_visited.add(next_node)
+                    node_queue.append(next_node)
+                logger.debug("end of the iteration\nnodes_visited: %s\nnode_queue: %s", nodes_visited, node_queue)
+            logger.debug("end of the main loop")
+        await self.database_connector.close()
 
     @timer
     async def _run_bfs_for_data_graph(self) -> None:

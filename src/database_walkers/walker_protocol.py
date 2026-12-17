@@ -16,6 +16,7 @@ class GraphWalkerProtocol(BaseWalkerProtocol):
         source_db_config: DatabaseConfig,
         data_sending_callback: Callable,
         graph_rule_manager: GraphRuleManager,
+        batch_mode: bool = False,
     ): ...
 
     async def start_walk(self) -> None: ...
