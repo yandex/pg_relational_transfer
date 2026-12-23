@@ -7,7 +7,6 @@ import sqlalchemy as sa
 
 from src.utils.safe_merge import safe_merge
 
-
 Ttable = TypeVar("Ttable")
 Tfield = TypeVar("Tfield")
 
@@ -57,6 +56,14 @@ class TableGraph[Ttable]:
         for targets in self._graph.values():
             yield from targets
 
+    def remove_edges_to(self, tables: set[Ttable]) -> "TableGraph":
+        pruned = TableGraph()
+        for edge in self.edges():
+            if edge.target_table not in tables:
+                pruned.add_edge(edge)
+
+        return pruned
+
     def get_inverse(self) -> "TableGraph":
         inverse_graph = TableGraph()
         for edge in self.edges():
@@ -86,7 +93,7 @@ class TableGraph[Ttable]:
 
 
 def build_table_graph_from_tables[Ttable](
-    *, database_tables: dict[str, sa.Table], extract_table_function: Callable[[sa.Table], Ttable]
+        *, database_tables: dict[str, sa.Table], extract_table_function: Callable[[sa.Table], Ttable]
 ) -> TableGraph[Ttable]:
     graph = TableGraph[Ttable]()
 

@@ -105,6 +105,7 @@ def clone_data(source_db: str, target_db: str, rule_path: str, walker: WalkerVer
         asyncio.run(data_manager.clone_data())
     except Exception:
         logger.exception("An exception occurred during operation")
+        sys.exit(1)
 
 
 @click.command("clear-data")

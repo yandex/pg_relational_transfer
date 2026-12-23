@@ -1,6 +1,8 @@
 from collections.abc import Callable
 from typing import Protocol
 
+import sqlalchemy as sa
+
 from src.data_structures.table_tree import TableTree
 from src.graph_rules import GraphRuleManager
 from src.utils.database_config import DatabaseConfig
@@ -17,6 +19,7 @@ class GraphWalkerProtocol(BaseWalkerProtocol):
         data_sending_callback: Callable,
         graph_rule_manager: GraphRuleManager,
         batch_mode: bool = False,
+        source_metadata: sa.MetaData | None = None,
     ): ...
 
     async def start_walk(self) -> None: ...
