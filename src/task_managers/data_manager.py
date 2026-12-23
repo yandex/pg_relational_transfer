@@ -51,11 +51,15 @@ class DataManager:
 
         self._validate_compatibility_of_walker_and_writer(walker_version=walker_version, writer_version=writer_version)
 
+        with SyncDatabaseConnector(database_dsn=self.source_db_config.dsn) as source_database_connector:
+            self._source_metadata = metadata_utils.get_reflected_metadata(database_connector=source_database_connector)
+
         self.additional_walker_kwargs = {}
         if walker_version == WalkerVersion.DATA_GRAPH_WALKER:
             graph_rule_manager: GraphRuleManager = RuleLoader.load_rules(rules_path=rule_path)
             self._validate_source_rules(source_rules=graph_rule_manager.source_rules)
             self.additional_walker_kwargs["graph_rule_manager"] = graph_rule_manager
+            self.additional_walker_kwargs["source_metadata"] = self._source_metadata
             self.additional_walker_kwargs["batch_mode"] = writer_version == WriterVersion.VIA_FDW_BATCH
         elif walker_version == WalkerVersion.TABLE_TREE_WALKER:
             table_tree = TableTreeLoader.load_table_tree(filename=rule_path)
@@ -69,6 +73,7 @@ class DataManager:
         async with self.writer_class(
             source_db_config=self.source_db_config,
             target_db_config=self.target_db_config,
+            source_metadata=self._source_metadata,
         ) as writer:
             walker = self.walker_class(
                 source_db_config=self.source_db_config,
@@ -78,9 +83,7 @@ class DataManager:
             await walker.start_walk()
 
     def _validate_source_rules(self, *, source_rules: SourceGraphRules) -> None:
-        with SyncDatabaseConnector(database_dsn=self.source_db_config.dsn) as source_database_connector:
-            metadata = metadata_utils.get_reflected_metadata(database_connector=source_database_connector)
-            database_tables = metadata_utils.get_tables_from_metadata(metadata=metadata)
+        database_tables = metadata_utils.get_tables_from_metadata(metadata=self._source_metadata)
         for table_name in source_rules.tables:
             if table_name not in database_tables:
                 raise TableNotFoundError(table_name)

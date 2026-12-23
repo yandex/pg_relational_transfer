@@ -1,10 +1,11 @@
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from logging import getLogger
 
-from src.config import settings
-from src.database_walkers.table_tree_walker import DataBatchCtidTableoid
+import sqlalchemy as sa
+
 from src.common.enums import IsolationLevel
+from src.config import settings
 from src.data_structures.data_node import DataNode
 from src.data_structures.table_graph import (
     RelationEdge,
@@ -14,13 +15,13 @@ from src.data_structures.table_graph import (
 from src.database import metadata_utils
 from src.database.connectors import AsyncDatabaseConnector
 from src.database.connectors.sync_connector import SyncDatabaseConnector
+from src.database_walkers.table_tree_walker import DataBatchCtidTableoid
 from src.graph_rules import GraphRuleManager
 from src.node_keepers.node_keeper import NodeIdKeeper
-from src.node_keepers.node_queue import NodeQueue
+from src.node_keepers.node_queue import NodeQueue, TableNodeQueue
 from src.utils.database_config import DatabaseConfig
 from src.utils.timer import timer
 from src.utils.sql_ident import quote_ident, quote_idents
-
 
 logger = getLogger("DATA_GRAPH_WALKER")
 
@@ -29,11 +30,12 @@ class DataGraphWalker:
     """The algorithm runs the BFS through the data graph, starting from the initial data"""
 
     def __init__(
-        self,
-        source_db_config: DatabaseConfig,
-        graph_rule_manager: GraphRuleManager,
-        data_sending_callback: Callable,
-        batch_mode: bool = False,
+            self,
+            source_db_config: DatabaseConfig,
+            graph_rule_manager: GraphRuleManager,
+            data_sending_callback: Callable,
+            batch_mode: bool = False,
+            source_metadata: sa.MetaData | None = None,
     ):
         self.database_connector = AsyncDatabaseConnector(database_dsn=source_db_config.dsn)
 
@@ -43,15 +45,47 @@ class DataGraphWalker:
         self.batch_mode = batch_mode
         self.batch_size = settings.BATCH_SIZE
 
-        with SyncDatabaseConnector(database_dsn=source_db_config.dsn) as sync_database_connector:
-            metadata = metadata_utils.get_reflected_metadata(database_connector=sync_database_connector)
-            self._database_tables = metadata_utils.get_tables_from_metadata(metadata)
+        if source_metadata is None:
+            with SyncDatabaseConnector(database_dsn=source_db_config.dsn) as sync_database_connector:
+                source_metadata = metadata_utils.get_reflected_metadata(database_connector=sync_database_connector)
+
+        self._database_tables = metadata_utils.get_tables_from_metadata(source_metadata)
 
     async def start_walk(self):
         if self.batch_mode:
             await self._run_bfs_for_data_graph_batched()
         else:
             await self._run_bfs_for_data_graph()
+
+    async def _build_graph_of_tables(self) -> TableGraph:
+        graph_of_tables = build_table_graph_from_tables(
+            database_tables=self._database_tables, extract_table_function=lambda table: table.name
+        )
+        graph_of_tables = graph_of_tables + graph_of_tables.get_inverse()  # делаем двунаправленный граф
+        graph_of_tables = self._graph_rule_manager.table_graph_rules.update_graph(graph_of_tables)
+
+        empty_tables = await self._find_empty_tables({edge.target_table for edge in graph_of_tables.edges()})
+        if empty_tables:
+            logger.info("Skipping %d empty tables", len(empty_tables))
+            logger.debug("Empty tables: %s", ", ".join(sorted(empty_tables)))
+            graph_of_tables = graph_of_tables.remove_edges_to(empty_tables)
+
+        logger.debug("graph_of_tables: %s", graph_of_tables)
+        return graph_of_tables
+
+    async def _find_empty_tables(self, tables: Iterable[str]) -> set[str]:
+        sorted_tables = sorted(tables)
+        if not sorted_tables:
+            return set()
+
+        query = " UNION ALL ".join(
+            f"SELECT {index} AS idx WHERE NOT EXISTS (SELECT 1 FROM {quote_ident(table)})"
+            for index, table in enumerate(sorted_tables)
+        )
+        async with await self.database_connector.connect() as conn:
+            rows = await self.database_connector.execute(conn, query)
+
+        return {sorted_tables[int(row["idx"])] for row in rows}
 
     async def _find_start_nodes(self) -> list[DataNode]:
         start_nodes: list[DataNode] = []
@@ -153,69 +187,43 @@ class DataGraphWalker:
                 tg.create_task(select_next_nodes(ref_node))
         return next_nodes
 
-    @staticmethod
-    def _pop_batch(node_queue: NodeQueue, batch_size: int = 1) -> list[DataNode]:
-        batch: list[DataNode] = []
-        if not node_queue:
-            return batch
-        batch.append(node_queue.popleft())
-        table = batch[0].table
-        while node_queue and len(batch) < batch_size and node_queue[0].table == table:
-            batch.append(node_queue.popleft())
-        return batch
-
+    @timer
     async def _run_bfs_for_data_graph_batched(self) -> None:
-        graph_of_tables = build_table_graph_from_tables(
-            database_tables=self._database_tables,
-            extract_table_function=lambda table: table.name
-        )
-        logger.debug("start_session...")
+        logger.debug("start session...")
         await self.database_connector.begin(IsolationLevel.REPEATABLE_READ, readonly=True)
-
-        graph_of_tables = graph_of_tables + graph_of_tables.get_inverse()
-        graph_of_tables = self._graph_rule_manager.table_graph_rules.update_graph(graph_of_tables)
-        logger.debug("graph_of_tables: %s", graph_of_tables)
+        graph_of_tables = await self._build_graph_of_tables()
 
         logger.debug("find start nodes...")
         start_nodes: list[DataNode] = await self._find_start_nodes()
         logger.debug("start nodes: %s", ", ".join(map(str, start_nodes)))
         nodes_visited = NodeIdKeeper(start_nodes)
-        node_queue = NodeQueue(start_nodes)
+        node_queue = TableNodeQueue(start_nodes)
         logger.debug("start of the main loop")
+
         while node_queue:
-            logger.debug("start of the iteration...")
-            cur_nodes: list[DataNode] = self._pop_batch(node_queue, batch_size=self.batch_size)
-            logger.debug("currrent nodes: %s", ", ".join(map(str, cur_nodes)))
-            logger.debug("push for copy...")
+            cur_nodes: list[DataNode] = node_queue.pop_batch(self.batch_size)
             batch = DataBatchCtidTableoid(
                 table=cur_nodes[0].table,
-                keys={(node.ctid, node.tableoid) for node in cur_nodes}
+                keys={(node.ctid, node.tableoid) for node in cur_nodes},
             )
+            logger.debug("batch: %s, %d nodes", batch.table, len(cur_nodes))
             self._data_sending_callback(batch=batch)
-            logger.debug("find next nodes...")
 
             for next_node in await self._find_next_nodes_batched(batch=batch, graph_of_tables=graph_of_tables):
-                logger.debug("next node: %s", next_node)
                 if next_node not in nodes_visited:
-                    logger.debug("new node!")
                     nodes_visited.add(next_node)
                     node_queue.append(next_node)
-                logger.debug("end of the iteration\nnodes_visited: %s\nnode_queue: %s", nodes_visited, node_queue)
-            logger.debug("end of the main loop")
+
+            logger.debug("queue: %s", node_queue)
+
+        logger.debug("end of the main loop")
         await self.database_connector.close()
 
     @timer
     async def _run_bfs_for_data_graph(self) -> None:
-        graph_of_tables = build_table_graph_from_tables(
-            database_tables=self._database_tables, extract_table_function=lambda table: table.name
-        )
-
         logger.debug("start session...")
         await self.database_connector.begin(IsolationLevel.REPEATABLE_READ, readonly=True)
-
-        graph_of_tables = graph_of_tables + graph_of_tables.get_inverse()  # делаем двунаправленный граф
-        graph_of_tables = self._graph_rule_manager.table_graph_rules.update_graph(graph_of_tables)
-        logger.debug("graph_of_tables: %s", graph_of_tables)
+        graph_of_tables = await self._build_graph_of_tables()
 
         logger.debug("find start nodes...")
         start_nodes: list[DataNode] = await self._find_start_nodes()
