@@ -124,16 +124,16 @@ class ReturnWalker:
                 self.progress['processed_total'] += processed_in_cycle
                 self.progress['visited_total'] = visited_total
 
-                logger.info(
-                    'cycle %s done: processed=%s, new=%s, processed_total=%s, visited_total=%s, next=%s, visited=%s',
-                    cycle,
-                    processed_in_cycle,
-                    new_in_cycle,
-                    self.progress['processed_total'],
-                    visited_total,
-                    self._format_count(next_counts),
-                    self._format_count(visited_counts)
-                )
+                # logger.info(
+                #     'cycle %s done: processed=%s, new=%s, processed_total=%s, visited_total=%s, next=%s, visited=%s',
+                #     cycle,
+                #     processed_in_cycle,
+                #     new_in_cycle,
+                #     self.progress['processed_total'],
+                #     visited_total,
+                #     self._format_count(next_counts),
+                #     self._format_count(visited_counts)
+                # )
                 await self._promote_next_to_frontier()
         finally:
             await conn_wrapper.release()
@@ -154,12 +154,12 @@ class ReturnWalker:
         return graph_of_tables
 
     async def _create_work_tables(self) -> None:
-        sql = ''
+        statements = []
         for schema_name in {WorkSchema.VISITED, WorkSchema.FRONTIER, WorkSchema.NEXT}:
-            sql += f"DROP SCHEMA IF EXISTS {schema_name} CASCADE;"
-            sql += f"CREATE SCHEMA {schema_name};"
-            await self._execute(f"DROP SCHEMA IF EXISTS {schema_name} CASCADE")
-            await self._execute(f"CREATE SCHEMA {schema_name}")
+            statements.append(f"DROP SCHEMA IF EXISTS {schema_name} CASCADE")
+            statements.append(f"CREATE SCHEMA {schema_name}")
+            # await self._execute(f"DROP SCHEMA IF EXISTS {schema_name} CASCADE")
+            # await self._execute(f"CREATE SCHEMA {schema_name}")
 
             for table_name in self._work_tables:
                 pk_columns = self._pk_columns(table_name)
@@ -169,13 +169,7 @@ class ReturnWalker:
                 )
                 pk_sql = quote_idents(tuple(column.name for column in pk_columns))
                 table_sql = self._work_table(schema_name, table_name)
-                sql += f"""
-                        CREATE UNLOGGED TABLE {table_sql} (
-                            {column_defs},
-                            PRIMARY KEY ({pk_sql})
-                        );
-                        """
-                await self._execute(
+                statements.append(
                     f"""
                     CREATE UNLOGGED TABLE {table_sql} (
                         {column_defs},
@@ -183,7 +177,16 @@ class ReturnWalker:
                     )
                     """
                 )
+                # await self._execute(
+                #     f"""
+                #     CREATE UNLOGGED TABLE {table_sql} (
+                #         {column_defs},
+                #         PRIMARY KEY ({pk_sql})
+                #     )
+                #     """
+                # )
         # await self._execute(sql)
+        await self._execute_many(';\n'.join(statements))
 
     async def _insert_start_keys(self) -> int:
         inserted_total = 0
@@ -317,6 +320,9 @@ class ReturnWalker:
     async def _execute(self, query, *args):
         return await self.database_connector.execute(self._connection, query, *args)
 
+    async def _execute_many(self, query) -> None:
+        await self.database_connector.execute_many(self._connection, query)
+
     async def _count_tables(self, kind: str) -> dict[str, int]:
         table_counts: dict[str, int] = {}
         for table_name in self._work_tables:
@@ -331,14 +337,21 @@ class ReturnWalker:
         return int(rows[0]['cnt'])
 
     async def _truncate_kind(self, kind: str) -> None:
-        for table_name in self._work_tables:
-            await self._execute(f"TRUNCATE {self._work_table(kind, table_name)}")
+        # for table_name in self._work_tables:
+        #     await self._execute(f"TRUNCATE {self._work_table(kind, table_name)}")
+        statements = [f"TRUNCATE {self._work_table(kind, table_name)}" for table_name in self._work_tables]
+        await self._execute_many(';\n'.join(statements))
 
     async def _promote_next_to_frontier(self) -> None:
+        statements = []
         for table_name in self._work_tables:
             frontier_table = self._work_table('frontier', table_name)
             next_table = self._work_table('next', table_name)
             pk_sql = quote_idents(self._pk_names(table_name))
-            await self._execute(f"TRUNCATE {frontier_table}")
-            await self._execute(f"INSERT INTO {frontier_table} ({pk_sql}) SELECT {pk_sql} FROM {next_table}")
-            await self._execute(f"TRUNCATE {next_table}")
+            statements.append(f"TRUNCATE {frontier_table}")
+            statements.append(f"INSERT INTO {frontier_table} ({pk_sql}) SELECT {pk_sql} FROM {next_table}")
+            statements.append(f"TRUNCATE {next_table}")
+            # await self._execute(f"TRUNCATE {frontier_table}")
+            # await self._execute(f"INSERT INTO {frontier_table} ({pk_sql}) SELECT {pk_sql} FROM {next_table}")
+            # await self._execute(f"TRUNCATE {next_table}")
+        await self._execute_many(';\n'.join(statements))

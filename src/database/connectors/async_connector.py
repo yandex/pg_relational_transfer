@@ -48,3 +48,10 @@ class AsyncDatabaseConnector:
         sql_queries_logger.info("%s, query arguments: %s\n", query.strip(), args)
         async with retry(exceptions=asyncpg.exceptions.PostgresConnectionError):
             return await connection.fetch(query, *args)
+
+    @staticmethod
+    async def execute_many(connection: asyncpg.Connection, query: str) -> Any:
+        stream_logger.debug("%s", query.strip())
+        sql_queries_logger.info("%s\n", query.strip())
+        async with retry(exceptions=asyncpg.exceptions.PostgresConnectionError):
+            return await connection.execute(query)
