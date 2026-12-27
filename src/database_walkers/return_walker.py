@@ -194,14 +194,17 @@ class ReturnWalker:
                     WHERE {condition}
                     ON CONFLICT DO NOTHING
                     RETURNING {pk_sql}
+                ),
+                into_frontier AS (
+                    INSERT INTO {frontier_table} ({pk_sql})
+                    SELECT {pk_sql} FROM inserted
+                    RETURNING {pk_sql}
                 )
-                INSERT INTO {frontier_table} ({pk_sql})
-                SELECT {pk_sql} FROM inserted
-                RETURNING {pk_sql}
+                SELECT count(*) AS cnt FROM into_frontier;
                 """
             )
-            inserted_total += len(rows)
-            count = len(rows)
+            inserted_total += int(rows[0]['cnt'])
+            count = int(rows[0]['cnt'])
             if count > 0:
                 self._frontier_count[table_name] = (
                     self._frontier_count.get(table_name, 0) + count
@@ -272,14 +275,18 @@ class ReturnWalker:
                 SELECT {target_pk_sql} FROM candidates
                 ON CONFLICT DO NOTHING
                 RETURNING {target_pk_sql}
+            ),
+            into_next AS (
+                INSERT INTO {self._work_table('next', edge.target_table)} ({target_pk_sql})
+                SELECT {target_pk_sql} FROM inserted
+                ON CONFLICT DO NOTHING 
+                RETURNING {target_pk_sql}
             )
-            INSERT INTO {self._work_table('next', edge.target_table)} ({target_pk_sql})
-            SELECT {target_pk_sql} FROM inserted
-            ON CONFLICT DO NOTHING 
-            RETURNING {target_pk_sql}
+            SELECT COUNT(*) AS cnt FROM into_next;
             """
         )
-        new_rows_count = len(rows)
+
+        new_rows_count = int(rows[0]['cnt'])
         if new_rows_count > 0:
             self._next_count[edge.target_table] = (
                 self._next_count.get(edge.target_table, 0) + new_rows_count
@@ -287,7 +294,7 @@ class ReturnWalker:
             self._visited_count[edge.target_table] = (
                 self._visited_count.get(edge.target_table, 0) + new_rows_count
             )
-        return len(rows)
+        return int(rows[0]['cnt'])
 
     @staticmethod
     def _format_count(counts: dict[str, int]) -> str:
