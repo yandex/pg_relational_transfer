@@ -10,6 +10,7 @@ class IsolationLevel(enum.StrEnum):
 class WalkerVersion(enum.StrEnum):
     DATA_GRAPH_WALKER = "data_graph_walker"
     TABLE_TREE_WALKER = "table_tree_walker"
+    RETURN_WALKER = "return_walker"
 
 
 class WriterVersion(enum.StrEnum):

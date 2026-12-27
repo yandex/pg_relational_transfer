@@ -4,7 +4,7 @@ from src.common.enums import WalkerVersion, WriterVersion
 from src.common.errors import TableNotFoundError
 from src.database import metadata_utils
 from src.database.connectors.sync_connector import SyncDatabaseConnector
-from src.database_walkers import DataGraphWalker, GraphWalkerProtocol, TableTreeWalker, TreeWalkerProtocol
+from src.database_walkers import DataGraphWalker, ReturnWalker, GraphWalkerProtocol, TableTreeWalker, TreeWalkerProtocol
 from src.database_writers import (
     BatchOfDataWriterViaFDW,
     DataWriterProtocol,
@@ -25,6 +25,7 @@ class DataManager:
     _VERSION_TO_WALKER_MAP: dict[WalkerVersion, type[GraphWalkerProtocol | TreeWalkerProtocol]] = {
         WalkerVersion.DATA_GRAPH_WALKER: DataGraphWalker,
         WalkerVersion.TABLE_TREE_WALKER: TableTreeWalker,
+        WalkerVersion.RETURN_WALKER: ReturnWalker,
     }
 
     _VERSION_TO_WRITER_MAP: dict[WriterVersion, type[DataWriterProtocol]] = {
@@ -55,12 +56,13 @@ class DataManager:
             self._source_metadata = metadata_utils.get_reflected_metadata(database_connector=source_database_connector)
 
         self.additional_walker_kwargs = {}
-        if walker_version == WalkerVersion.DATA_GRAPH_WALKER:
+        if walker_version in {WalkerVersion.DATA_GRAPH_WALKER, WalkerVersion.RETURN_WALKER}:
             graph_rule_manager: GraphRuleManager = RuleLoader.load_rules(rules_path=rule_path)
             self._validate_source_rules(source_rules=graph_rule_manager.source_rules)
             self.additional_walker_kwargs["graph_rule_manager"] = graph_rule_manager
             self.additional_walker_kwargs["source_metadata"] = self._source_metadata
-            self.additional_walker_kwargs["batch_mode"] = writer_version == WriterVersion.VIA_FDW_BATCH
+            if walker_version == WalkerVersion.DATA_GRAPH_WALKER:
+                self.additional_walker_kwargs["batch_mode"] = writer_version == WriterVersion.VIA_FDW_BATCH
         elif walker_version == WalkerVersion.TABLE_TREE_WALKER:
             table_tree = TableTreeLoader.load_table_tree(filename=rule_path)
             self.additional_walker_kwargs["table_tree"] = table_tree

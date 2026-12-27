@@ -20,6 +20,7 @@ class GraphWalkerProtocol(BaseWalkerProtocol):
         graph_rule_manager: GraphRuleManager,
         batch_mode: bool = False,
         source_metadata: sa.MetaData | None = None,
+        **kwargs,
     ): ...
 
     async def start_walk(self) -> None: ...
