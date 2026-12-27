@@ -59,6 +59,11 @@ class ReturnWalker:
 
         self._database_tables = metadata_utils.get_tables_from_metadata(source_metadata)
         self._work_tables = [table.name for table in self._database_tables.values() if table.primary_key.columns]
+
+        self._visited_count: dict[str, int] = {}
+        self._frontier_count: dict[str, int] = {}
+        self._next_count: dict[str, int] = {}
+
         self.progress = {
             "cycle": 0,
             "processed_in_cycle": 0,
@@ -90,50 +95,42 @@ class ReturnWalker:
             logger.info("create unlogged work tables")
             await self._create_work_tables()
 
+            self._frontier_count = {}
+            self._visited_count = {}
+            self._next_count = {}
             logger.info("insert start keys")
             start_count = await self._insert_start_keys()
             self.progress['visited_total'] = start_count
             logger.info('start keys inserted: %s', start_count)
 
             cycle = 0
-            while True:
-                frontier_counts = await self._count_tables('frontier')
-                processed_in_cycle = sum(frontier_counts.values())
-                if processed_in_cycle == 0:
-                    break
+            while self._frontier_count:
+                processed_in_cycle = sum(self._frontier_count.values())
                 cycle += 1
                 self.progress['cycle'] = cycle
                 self.progress['processed_in_cycle'] = processed_in_cycle
+                self.progress['visited_total'] = sum(self._visited_count.values())
                 logger.info(
                     'cycle %s, start: processing %s rows, frontier=%s, visited_total=%s',
-                    cycle,
-                    processed_in_cycle,
-                    self._format_count(frontier_counts),
+                    self.progress['cycle'],
+                    self.progress['new_in_cycle'],
+                    self._format_count(self._frontier_count),
                     self.progress['visited_total']
                 )
-                await self._truncate_kind('next')
+                self._next_count = {}
                 await self._expand_frontier(graph_of_tables)
-
-                # takes too much time
-                next_counts = await self._count_tables('next')
-                visited_counts = await self._count_tables('visited')
-                new_in_cycle = sum(next_counts.values())
-                visited_total = sum(visited_counts.values())
-
-                self.progress['new_in_cycle'] = new_in_cycle
-                self.progress['processed_total'] += processed_in_cycle
-                self.progress['visited_total'] = visited_total
-
-                # logger.info(
-                #     'cycle %s done: processed=%s, new=%s, processed_total=%s, visited_total=%s, next=%s, visited=%s',
-                #     cycle,
-                #     processed_in_cycle,
-                #     new_in_cycle,
-                #     self.progress['processed_total'],
-                #     visited_total,
-                #     self._format_count(next_counts),
-                #     self._format_count(visited_counts)
-                # )
+                new_in_cycle = sum(self._next_count.values())
+                self.progress['new_in_cycle'] = sum(self._next_count.values())
+                self.progress['processed_total'] += self.progress['processed_in_cycle']
+                self.progress['visited_total'] = sum(self._visited_count.values())
+                logger.info(
+                    "cycle done: processed=%s, new=%s, processed_total=%s, visited_total=%s, next=%s",
+                    self.progress['processed_in_cycle'],
+                    self.progress['new_in_cycle'],
+                    self.progress['processed_total'],
+                    self.progress['visited_total'],
+                    self._format_count(self._next_count)
+                )
                 await self._promote_next_to_frontier()
         finally:
             await conn_wrapper.release()
@@ -158,8 +155,6 @@ class ReturnWalker:
         for schema_name in {WorkSchema.VISITED, WorkSchema.FRONTIER, WorkSchema.NEXT}:
             statements.append(f"DROP SCHEMA IF EXISTS {schema_name} CASCADE")
             statements.append(f"CREATE SCHEMA {schema_name}")
-            # await self._execute(f"DROP SCHEMA IF EXISTS {schema_name} CASCADE")
-            # await self._execute(f"CREATE SCHEMA {schema_name}")
 
             for table_name in self._work_tables:
                 pk_columns = self._pk_columns(table_name)
@@ -177,15 +172,6 @@ class ReturnWalker:
                     )
                     """
                 )
-                # await self._execute(
-                #     f"""
-                #     CREATE UNLOGGED TABLE {table_sql} (
-                #         {column_defs},
-                #         PRIMARY KEY ({pk_sql})
-                #     )
-                #     """
-                # )
-        # await self._execute(sql)
         await self._execute_many(';\n'.join(statements))
 
     async def _insert_start_keys(self) -> int:
@@ -215,12 +201,19 @@ class ReturnWalker:
                 """
             )
             inserted_total += len(rows)
-            logger.info("start table %s: %s rows", table_name, len(rows))
+            count = len(rows)
+            if count > 0:
+                self._frontier_count[table_name] = (
+                    self._frontier_count.get(table_name, 0) + count
+                )
+                self._visited_count[table_name] = (
+                    self._visited_count.get(table_name, 0) + count
+                )
+            logger.info("start table %s: %s rows", table_name, count)
         return inserted_total
 
     async def _expand_frontier(self, graph_of_tables: TableGraph) -> None:
-        for table_name in self._work_tables:
-            frontier_count = await self._count_table('frontier', table_name)
+        for table_name, frontier_count in self._frontier_count.items():
             if frontier_count == 0:
                 continue
 
@@ -286,6 +279,14 @@ class ReturnWalker:
             RETURNING {target_pk_sql}
             """
         )
+        new_rows_count = len(rows)
+        if new_rows_count > 0:
+            self._next_count[edge.target_table] = (
+                self._next_count.get(edge.target_table, 0) + new_rows_count
+            )
+            self._visited_count[edge.target_table] = (
+                self._visited_count.get(edge.target_table, 0) + new_rows_count
+            )
         return len(rows)
 
     @staticmethod
@@ -337,21 +338,23 @@ class ReturnWalker:
         return int(rows[0]['cnt'])
 
     async def _truncate_kind(self, kind: str) -> None:
-        # for table_name in self._work_tables:
-        #     await self._execute(f"TRUNCATE {self._work_table(kind, table_name)}")
         statements = [f"TRUNCATE {self._work_table(kind, table_name)}" for table_name in self._work_tables]
         await self._execute_many(';\n'.join(statements))
 
     async def _promote_next_to_frontier(self) -> None:
         statements = []
-        for table_name in self._work_tables:
+        tables = set(self._frontier_count) | set(self._next_count)
+
+        for table_name in tables:
             frontier_table = self._work_table('frontier', table_name)
             next_table = self._work_table('next', table_name)
             pk_sql = quote_idents(self._pk_names(table_name))
-            statements.append(f"TRUNCATE {frontier_table}")
-            statements.append(f"INSERT INTO {frontier_table} ({pk_sql}) SELECT {pk_sql} FROM {next_table}")
-            statements.append(f"TRUNCATE {next_table}")
-            # await self._execute(f"TRUNCATE {frontier_table}")
-            # await self._execute(f"INSERT INTO {frontier_table} ({pk_sql}) SELECT {pk_sql} FROM {next_table}")
-            # await self._execute(f"TRUNCATE {next_table}")
-        await self._execute_many(';\n'.join(statements))
+            if table_name in self._frontier_count:
+                statements.append(f"TRUNCATE {frontier_table}")
+            if table_name in self._next_count:
+                statements.append(f"INSERT INTO {frontier_table} ({pk_sql}) SELECT {pk_sql} FROM {next_table}")
+                statements.append(f"TRUNCATE {next_table}")
+        if statements:
+            await self._execute_many(';\n'.join(statements))
+        self._frontier_count = dict(self._next_count)
+        self._next_count = {}
